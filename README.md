@@ -67,10 +67,52 @@ Decoding conventions:
   (lockout); the manual warns the lockout register changes constantly
   otherwise.
 
-## Writes: the outdoor temperature only
+## Writes: outdoor temperature and water setpoint
 
-The one write is the outdoor temperature, for a boiler whose own outdoor
-sensor reads wrong (in sun, say):
+Two writes are supported, both through one call that a caller repeats on a
+timer:
+
+```python
+scale = SetpointScale(70.0, 180.0, volts_at_min=1.7)  # from the installer menu
+await boiler.bms.async_write_commands(
+    outdoor_temperature=41.5, water_setpoint=115.0, scale=scale
+)  # every 30 s or so
+...
+await boiler.bms.async_write_commands(outdoor_temperature=41.5)  # setpoint off
+await boiler.bms.async_write_commands()  # everything back to the boiler
+```
+
+Each call states the whole command: a value given is written and its 40001
+bit set, a value left out has its bit cleared. The call owns three bits of
+40001 (outdoor 5, setpoint 2, BMS enable 0, which it always clears) and
+keeps the rest as last read. That matters because every write to 40001
+counts as a refresh: a writer that kept a stale command bit as it found it
+would keep that command alive for as long as it kept writing. Run one
+writer per boiler.
+
+### Water setpoint
+
+With the boiler's BMS TYPE set to SETPOINT (installer menu, Control Modes),
+40003 is a water setpoint instead of a firing rate. The board takes it as
+whole percent of its 0-10 V input, mapped to a temperature by the BMS
+settings in the same menu; `SetpointScale` holds them. The boiler only treats
+the input as a call above its ON volts, so `scale.lowest_setpoint` is the
+lowest setpoint it will take.
+
+While a setpoint is commanded the boiler runs on it alone. It is the call as
+well as the target: the boiler's thermostat inputs, reset curve and boost are
+set aside. Checked live on a Knight WHB399N set to 70 F at 1.7 V and 180 F at
+10 V, with its tank thermostat calling (status 21, target 109 F): 40 % gave a
+100 F target and status 22 (BMS demand) within 10 s. Without bit 0, 40002
+goes on reading the boiler's own call. When the writes stop altogether, the
+boiler returns to its own control after its BAS TIMEOUT (measured: about
+95-100 s with a 90 s timeout). Not checked yet: whether the boiler's space
+heat setpoint (SH1) caps a commanded setpoint above it.
+
+### Outdoor temperature
+
+The outdoor temperature is for a boiler whose own outdoor sensor reads wrong
+(in sun, say). The older outdoor-only calls still work:
 
 ```python
 await boiler.bms.async_feed_outdoor_temperature(41.5)  # at least every 4 min
@@ -113,7 +155,7 @@ matches this, re-encoded with the read formula
 is fine below freezing; only the written path breaks. So Fahrenheit writes
 below 32 F raise `ValueError`. Clamp to 32 F instead; a reset curve is
 normally at its cap long before then. The other BMS writes (enable,
-setpoints, rate) aren't implemented.
+thermostat commands, tank setpoint, firing rate) aren't implemented.
 
 ### Fahrenheit only, for now
 
