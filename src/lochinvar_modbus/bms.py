@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from modbus_connection.model import Component, integer
@@ -13,7 +14,73 @@ from .enums import BmsConfiguration, TemperatureUnit
 if TYPE_CHECKING:
     from modbus_connection import ModbusUnit
 
-__all__ = ["Bms"]
+__all__ = ["Bms", "SetpointScale"]
+
+
+@dataclass(frozen=True)
+class SetpointScale:
+    """How the boiler turns its 0-10 V input, and so 40003, into a water setpoint.
+
+    The values come from the boiler's installer menu, BMS section, which shows
+    the temperature screens only once BMS TYPE is set to SETPOINT: BMS temp at
+    low and at high analog input, volts at min and at max, and ON volts.
+    Temperatures are in the boiler's display unit. 40003 carries the input in
+    whole percent of 10 V (40 % is 4.0 V), so a setpoint lands on a step of
+    about 1.3 F with the default span.
+
+    The boiler only treats the input as a call above ON volts, so the lowest
+    setpoint it takes is a step above the one that maps to ``on_volts``.
+    Checked live on a Knight WHB399N set to 70 F at 1.7 V and 180 F at 10 V:
+    40 % gave a 100 F target (the line gives 100.5).
+    """
+
+    temperature_at_min: float
+    temperature_at_max: float
+    volts_at_min: float = 2.0
+    volts_at_max: float = 10.0
+    on_volts: float = 2.0
+
+    def __post_init__(self) -> None:
+        """Refuse a scale that runs backwards or past 10 V."""
+        if not self.temperature_at_min < self.temperature_at_max:
+            raise ValueError("temperature_at_min must be below temperature_at_max")
+        if not 0 <= self.volts_at_min < self.volts_at_max <= 10:
+            raise ValueError("need 0 <= volts_at_min < volts_at_max <= 10")
+
+    def percent(self, degrees: float) -> int:
+        """The 40003 value for a water setpoint.
+
+        Raises ``ValueError`` for a setpoint the boiler would not take as a call
+        or that is past the top of the scale.
+        """
+        span_t = self.temperature_at_max - self.temperature_at_min
+        span_v = self.volts_at_max - self.volts_at_min
+        volts = (
+            self.volts_at_min + (degrees - self.temperature_at_min) * span_v / span_t
+        )
+        percent = round(volts * 10)
+        if percent <= round(self.on_volts * 10) or percent > round(
+            self.volts_at_max * 10
+        ):
+            raise ValueError(
+                f"{degrees} is outside {self.lowest_setpoint} to"
+                f" {self.temperature_at_max}"
+            )
+        return percent
+
+    def degrees(self, percent: int) -> float:
+        """The water setpoint a 40003 value stands for, to 0.1 degree."""
+        span_t = self.temperature_at_max - self.temperature_at_min
+        span_v = self.volts_at_max - self.volts_at_min
+        volts = percent / 10
+        return round(
+            self.temperature_at_min + (volts - self.volts_at_min) * span_t / span_v, 1
+        )
+
+    @property
+    def lowest_setpoint(self) -> float:
+        """The lowest setpoint the boiler takes as a call."""
+        return self.degrees(round(self.on_volts * 10) + 1)
 
 
 class Bms(Component):
@@ -27,9 +94,11 @@ class Bms(Component):
     outdoor, system supply and DHW recirculation sensors. 40002 then mirrors
     its hardwired thermostat demand.
 
-    The one write supported so far is the outdoor temperature (see
-    ``async_feed_outdoor_temperature``). Checked live on a Knight Wall Hung:
-    feeding 60.0 F moved its reset target from 109 F to 94 F.
+    Two writes are supported: the outdoor temperature and a water setpoint,
+    both through ``async_write_commands``, which a caller repeats on a timer.
+    Checked live on a Knight Wall Hung: feeding 60.0 F moved its reset target
+    from 109 F to 94 F, and a 40 % setpoint command gave a 100 F target.
+    ``async_feed_outdoor_temperature`` is the older outdoor-only write.
     """
 
     configuration = integer(0, signed=False)
@@ -57,6 +126,9 @@ class Bms(Component):
     def __init__(self, unit: ModbusUnit, temperature_unit: TemperatureUnit) -> None:
         super().__init__(unit)
         self.temperature_unit = temperature_unit
+        # Whether the last async_write_commands sent a setpoint, so stopping it
+        # zeroes 40003 even before a poll has read the value back.
+        self._setpoint_sent = False
 
     @property
     def tank_setpoint(self) -> float | None:
@@ -99,6 +171,84 @@ class Bms(Component):
         if self.configuration is None:
             return None
         return bool(self.configuration & BmsConfiguration.OUTDOOR_TEMPERATURE)
+
+    @property
+    def water_setpoint_commanded(self) -> bool | None:
+        """Whether the boiler is taking its water setpoint from 40003."""
+        if self.configuration is None:
+            return None
+        return bool(self.configuration & BmsConfiguration.RATE_COMMAND)
+
+    async def async_write_commands(
+        self,
+        *,
+        outdoor_temperature: float | None = None,
+        water_setpoint: float | None = None,
+        scale: SetpointScale | None = None,
+    ) -> None:
+        """Write everything this library commands, in one pass.
+
+        Call it on a timer, at least as often as the boiler's BAS TIMEOUT
+        (installer menu) and every 4 minutes. Each call says the whole state:
+        a value given is written and its bit set, a value left out has its bit
+        cleared. So stopping a command is just leaving it out of the next call,
+        and calling with nothing hands everything back to the boiler.
+
+        This owns three bits of 40001 and sets or clears them on every call:
+        outdoor temperature (5), rate/setpoint command (2) and BMS enable (0).
+        Bit 0 is always cleared: it hands the boiler's call to 40002, which
+        this doesn't write. The other bits are kept as last read. Owning the
+        bits matters because every 40001 write counts as a BMS refresh: a
+        write that kept a stale command bit as read would keep that command
+        alive for as long as the writes went on.
+
+        A water setpoint needs the boiler's BMS TYPE set to SETPOINT and its
+        ``scale``. While one is commanded the boiler runs on it alone: it is
+        the call as well as the target, and the boiler's own thermostat
+        inputs, reset curve and boost are set aside. Checked live on a
+        Knight WHB399N: with its tank thermostat calling (status 21, target
+        109 F), bit 2 and 40 % gave a 100 F target and status 22 (BMS
+        demand) within 10 s. Without bit 0, 40002 goes on reading the
+        boiler's own call.
+
+        Raises ``ValueError`` before writing anything for an outdoor value
+        ``async_feed_outdoor_temperature`` would refuse, a setpoint off the
+        scale, or a setpoint with no scale.
+        """
+        raw_outdoor = None
+        if outdoor_temperature is not None:
+            raw_outdoor = _temperature.encode_measured(
+                outdoor_temperature, self.temperature_unit
+            )
+        percent = None
+        if water_setpoint is not None:
+            if scale is None:
+                raise ValueError("a water setpoint needs the boiler's SetpointScale")
+            percent = scale.percent(water_setpoint)
+
+        bits = (self.configuration or 0) & ~(
+            BmsConfiguration.BOILER_ENABLE
+            | BmsConfiguration.RATE_COMMAND
+            | BmsConfiguration.OUTDOOR_TEMPERATURE
+        )
+        if raw_outdoor is not None:
+            bits |= BmsConfiguration.OUTDOOR_TEMPERATURE
+        if percent is not None:
+            bits |= BmsConfiguration.RATE_COMMAND
+
+        # Values before the bits that make the boiler use them, and a stopped
+        # setpoint's bit cleared before its value is zeroed, so the boiler
+        # never acts on a half-written command. Function 16 throughout, as in
+        # async_feed_outdoor_temperature.
+        unit = self.modbus_unit
+        if raw_outdoor is not None:
+            await unit.write_registers(5, [raw_outdoor])
+        if percent is not None:
+            await unit.write_registers(2, [percent])
+        await unit.write_registers(0, [int(bits)])
+        if percent is None and (self._setpoint_sent or self.rate_command):
+            await unit.write_registers(2, [0])
+        self._setpoint_sent = percent is not None
 
     async def async_feed_outdoor_temperature(self, degrees: float) -> None:
         """Make the boiler use ``degrees`` as the outdoor temperature.
