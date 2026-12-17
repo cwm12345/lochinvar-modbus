@@ -205,3 +205,32 @@ async def test_heat_writes_come_before_the_bits(
         outdoor_temperature=41.0, water_setpoint=110.0, scale=LIVE, heat_enable=True
     )
     assert order == [5, 2, 1, 0]
+
+
+async def test_heat_off_zeroes_the_setpoint(
+    unit: MockModbusUnit, boiler: LochinvarBoiler
+) -> None:
+    await boiler.async_update()
+    await boiler.bms.async_write_commands(
+        water_setpoint=110.0, scale=LIVE, heat_enable=True
+    )
+    await boiler.async_update()
+    await boiler.bms.async_write_commands(
+        water_setpoint=110.0, scale=LIVE, heat_enable=False
+    )
+    assert unit.holding[2] == 0
+    assert unit.holding[1] == 0
+    assert unit.holding[0] == ENABLE | SETPOINT
+    await boiler.async_update()
+    await boiler.bms.async_write_commands(
+        water_setpoint=110.0, scale=LIVE, heat_enable=True
+    )
+    assert unit.holding[2] == LIVE.percent(110.0)
+    assert unit.holding[1] == 1
+
+
+async def test_heat_off_still_checks_the_setpoint(
+    unit: MockModbusUnit, boiler: LochinvarBoiler
+) -> None:
+    with pytest.raises(ValueError):
+        await boiler.bms.async_write_commands(water_setpoint=110.0, heat_enable=False)

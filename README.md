@@ -120,13 +120,17 @@ the coil that stands in for room thermostat 1, written 1 or 0. The other
 40002 bits are kept as last read. Off stops space heating whatever the
 boiler's own thermostat input says; DHW keeps running from the boiler's own
 tank sensor. Leave it out and the boiler's own input has the call again.
+Off with a water setpoint writes the setpoint as 0 % (its bit stays set):
+a nonzero setpoint is a call for heat on its own.
 While bit 0 is set, 40002 (and so `room_thermostat_1_demand`) reads the
 commanded value, not the wired thermostat. `bms.heat_commanded` says which.
 
 Checked live on a Knight WHB399N with its thermostat input calling: off gave
 standby (status 33) within 10 s and no flame for 3 minutes; raising the DHW
 tank setpoint while off started a DHW call at once (status 19, target 149 F);
-on with a 47 % setpoint gave status 22 and a 109 F target within 11 s.
+on with a 47 % setpoint gave status 22 and a 109 F target within 11 s. Off with
+the 47 % setpoint left in place stayed in status 22 for 4 minutes, which is why
+off now zeroes it.
 
 ### Outdoor temperature
 
