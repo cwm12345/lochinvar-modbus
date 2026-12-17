@@ -224,7 +224,11 @@ class Bms(Component):
         40002, the coil that stands in for room thermostat 1, written 1 for
         on or 0 for off. The other 40002 bits are kept as last read. Off
         stops space heating whatever the boiler's own thermostat input says,
-        and DHW goes on as normal from the boiler's own tank sensor. On with
+        and DHW goes on as normal from the boiler's own tank sensor. Off with
+        a water setpoint writes the setpoint as 0 % (bit 2 still set): a
+        nonzero setpoint is a call of its own, so off with 47 % kept a Knight
+        WHB399N in status 22 at a 109 F target for 4 minutes, while off with
+        0 % gave standby within 10 s. On with
         a water setpoint gives status 22 at that setpoint. Checked live on a
         Knight WHB399N with its thermostat input calling: off gave standby
         (status 33) within 10 s and no flame; a DHW call while off ran as
@@ -246,6 +250,12 @@ class Bms(Component):
             if scale is None:
                 raise ValueError("a water setpoint needs the boiler's SetpointScale")
             percent = scale.percent(water_setpoint)
+
+        if heat_enable is False and percent is not None:
+            # A nonzero setpoint calls for heat by itself (status 22), so off
+            # has to zero it. The bit stays set so the boiler's own call
+            # doesn't come back.
+            percent = 0
 
         command = None
         if heat_enable is not None:
