@@ -1,5 +1,5 @@
 # Written by Claude, guided by Chris.
-"""The one-pass BMS command write: outdoor temperature and water setpoint."""
+"""The one-pass BMS command write: outdoor temperature, water setpoint, heat call."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from lochinvar_modbus import BmsConfiguration, LochinvarBoiler, SetpointScale
 LIVE = SetpointScale(70.0, 180.0, volts_at_min=1.7)
 OUTDOOR = BmsConfiguration.OUTDOOR_TEMPERATURE
 SETPOINT = BmsConfiguration.RATE_COMMAND
+ENABLE = BmsConfiguration.BOILER_ENABLE
 
 
 def test_the_live_scale() -> None:
@@ -146,3 +147,61 @@ async def test_command_writes_are_function_16(
     )
     await boiler.bms.async_write_commands()
     assert codes == [0x10] * 5
+
+
+async def test_heat_off_takes_the_call_and_turns_it_off(
+    unit: MockModbusUnit, boiler: LochinvarBoiler
+) -> None:
+    await boiler.async_update()
+    assert boiler.bms.heat_commanded is False
+    await boiler.bms.async_write_commands(outdoor_temperature=41.0, heat_enable=False)
+    assert unit.holding[1] == 0
+    assert unit.holding[0] == OUTDOOR | ENABLE
+    await boiler.async_update()
+    assert boiler.bms.heat_commanded is True
+
+
+async def test_heat_on_with_a_setpoint(
+    unit: MockModbusUnit, boiler: LochinvarBoiler
+) -> None:
+    await boiler.async_update()
+    await boiler.bms.async_write_commands(
+        water_setpoint=110.0, scale=LIVE, heat_enable=True
+    )
+    assert unit.holding[1] == 1
+    assert unit.holding[2] == LIVE.percent(110.0)
+    assert unit.holding[0] == ENABLE | SETPOINT
+
+
+async def test_leaving_heat_out_hands_the_call_back(
+    unit: MockModbusUnit, boiler: LochinvarBoiler
+) -> None:
+    await boiler.async_update()
+    await boiler.bms.async_write_commands(heat_enable=False)
+    await boiler.async_update()
+    await boiler.bms.async_write_commands(outdoor_temperature=41.0)
+    assert unit.holding[0] == OUTDOOR
+
+
+async def test_other_command_bits_are_kept(
+    unit: MockModbusUnit, boiler: LochinvarBoiler
+) -> None:
+    unit.holding[1] = 0b10000  # tank thermostat coil, not ours
+    await boiler.async_update()
+    await boiler.bms.async_write_commands(heat_enable=True)
+    assert unit.holding[1] == 0b10001
+    await boiler.async_update()
+    await boiler.bms.async_write_commands(heat_enable=False)
+    assert unit.holding[1] == 0b10000
+
+
+async def test_heat_writes_come_before_the_bits(
+    unit: MockModbusUnit, boiler: LochinvarBoiler
+) -> None:
+    order: list[int] = []
+    unit.on_write(lambda event: order.append(event.address))
+    await boiler.async_update()
+    await boiler.bms.async_write_commands(
+        outdoor_temperature=41.0, water_setpoint=110.0, scale=LIVE, heat_enable=True
+    )
+    assert order == [5, 2, 1, 0]

@@ -94,8 +94,9 @@ class Bms(Component):
     outdoor, system supply and DHW recirculation sensors. 40002 then mirrors
     its hardwired thermostat demand.
 
-    Two writes are supported: the outdoor temperature and a water setpoint,
-    both through ``async_write_commands``, which a caller repeats on a timer.
+    Three writes are supported: the outdoor temperature, a water setpoint and
+    the space-heat call, all through ``async_write_commands``, which a caller
+    repeats on a timer.
     Checked live on a Knight Wall Hung: feeding 60.0 F moved its reset target
     from 109 F to 94 F, and a 40 % setpoint command gave a 100 F target.
     ``async_feed_outdoor_temperature`` is the older outdoor-only write.
@@ -173,6 +174,13 @@ class Bms(Component):
         return bool(self.configuration & BmsConfiguration.OUTDOOR_TEMPERATURE)
 
     @property
+    def heat_commanded(self) -> bool | None:
+        """Whether the boiler is taking its space-heat call from 40002 (bit 0)."""
+        if self.configuration is None:
+            return None
+        return bool(self.configuration & BmsConfiguration.BOILER_ENABLE)
+
+    @property
     def water_setpoint_commanded(self) -> bool | None:
         """Whether the boiler is taking its water setpoint from 40003."""
         if self.configuration is None:
@@ -185,6 +193,7 @@ class Bms(Component):
         outdoor_temperature: float | None = None,
         water_setpoint: float | None = None,
         scale: SetpointScale | None = None,
+        heat_enable: bool | None = None,
     ) -> None:
         """Write everything this library commands, in one pass.
 
@@ -196,8 +205,7 @@ class Bms(Component):
 
         This owns three bits of 40001 and sets or clears them on every call:
         outdoor temperature (5), rate/setpoint command (2) and BMS enable (0).
-        Bit 0 is always cleared: it hands the boiler's call to 40002, which
-        this doesn't write. The other bits are kept as last read. Owning the
+        The other bits are kept as last read. Owning the
         bits matters because every 40001 write counts as a BMS refresh: a
         write that kept a stale command bit as read would keep that command
         alive for as long as the writes went on.
@@ -210,6 +218,19 @@ class Bms(Component):
         109 F), bit 2 and 40 % gave a 100 F target and status 22 (BMS
         demand) within 10 s. Without bit 0, 40002 goes on reading the
         boiler's own call.
+
+        ``heat_enable`` takes over the boiler's space-heat call (Control
+        Mode 2 in the MODB-I-O manual): bit 0 of 40001 set, and bit 0 of
+        40002, the coil that stands in for room thermostat 1, written 1 for
+        on or 0 for off. The other 40002 bits are kept as last read. Off
+        stops space heating whatever the boiler's own thermostat input says,
+        and DHW goes on as normal from the boiler's own tank sensor. On with
+        a water setpoint gives status 22 at that setpoint. Checked live on a
+        Knight WHB399N with its thermostat input calling: off gave standby
+        (status 33) within 10 s and no flame; a DHW call while off ran as
+        usual (status 19); on with 47 % gave status 22 and a 109 F target
+        within 11 s. Left out, bit 0 is cleared and the boiler's own input
+        has the call again.
 
         Raises ``ValueError`` before writing anything for an outdoor value
         ``async_feed_outdoor_temperature`` would refuse, a setpoint off the
@@ -226,6 +247,10 @@ class Bms(Component):
                 raise ValueError("a water setpoint needs the boiler's SetpointScale")
             percent = scale.percent(water_setpoint)
 
+        command = None
+        if heat_enable is not None:
+            command = ((self.command or 0) & ~1) | int(heat_enable)
+
         bits = (self.configuration or 0) & ~(
             BmsConfiguration.BOILER_ENABLE
             | BmsConfiguration.RATE_COMMAND
@@ -235,6 +260,8 @@ class Bms(Component):
             bits |= BmsConfiguration.OUTDOOR_TEMPERATURE
         if percent is not None:
             bits |= BmsConfiguration.RATE_COMMAND
+        if command is not None:
+            bits |= BmsConfiguration.BOILER_ENABLE
 
         # Values before the bits that make the boiler use them, and a stopped
         # setpoint's bit cleared before its value is zeroed, so the boiler
@@ -245,6 +272,8 @@ class Bms(Component):
             await unit.write_registers(5, [raw_outdoor])
         if percent is not None:
             await unit.write_registers(2, [percent])
+        if command is not None:
+            await unit.write_registers(1, [command])
         await unit.write_registers(0, [int(bits)])
         if percent is None and (self._setpoint_sent or self.rate_command):
             await unit.write_registers(2, [0])

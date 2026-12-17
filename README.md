@@ -67,9 +67,9 @@ Decoding conventions:
   (lockout); the manual warns the lockout register changes constantly
   otherwise.
 
-## Writes: outdoor temperature and water setpoint
+## Writes: outdoor temperature, water setpoint and space-heat call
 
-Two writes are supported, both through one call that a caller repeats on a
+Three writes are supported, all through one call that a caller repeats on a
 timer:
 
 ```python
@@ -78,14 +78,17 @@ await boiler.bms.async_write_commands(
     outdoor_temperature=41.5, water_setpoint=115.0, scale=scale
 )  # every 30 s or so
 ...
+await boiler.bms.async_write_commands(
+    outdoor_temperature=41.5, heat_enable=False
+)  # space heat off, DHW still runs
 await boiler.bms.async_write_commands(outdoor_temperature=41.5)  # setpoint off
 await boiler.bms.async_write_commands()  # everything back to the boiler
 ```
 
 Each call states the whole command: a value given is written and its 40001
 bit set, a value left out has its bit cleared. The call owns three bits of
-40001 (outdoor 5, setpoint 2, BMS enable 0, which it always clears) and
-keeps the rest as last read. That matters because every write to 40001
+40001 (outdoor 5, setpoint 2, BMS enable 0) and keeps the rest as last
+read. That matters because every write to 40001
 counts as a refresh: a writer that kept a stale command bit as it found it
 would keep that command alive for as long as it kept writing. Run one
 writer per boiler.
@@ -106,8 +109,24 @@ set aside. Checked live on a Knight WHB399N set to 70 F at 1.7 V and 180 F at
 100 F target and status 22 (BMS demand) within 10 s. Without bit 0, 40002
 goes on reading the boiler's own call. When the writes stop altogether, the
 boiler returns to its own control after its BAS TIMEOUT (measured: about
-95-100 s with a 90 s timeout). Not checked yet: whether the boiler's space
-heat setpoint (SH1) caps a commanded setpoint above it.
+95-100 s with a 90 s timeout). A commanded setpoint isn't capped by the boiler's space
+heat setpoint (SH1): 115 F held with SH1 at 110 F.
+
+### Space-heat call
+
+`heat_enable=True` or `False` takes over the boiler's space-heat call
+(Control Mode 2 in the MODB-I-O manual): bit 0 of 40001, and bit 0 of 40002,
+the coil that stands in for room thermostat 1, written 1 or 0. The other
+40002 bits are kept as last read. Off stops space heating whatever the
+boiler's own thermostat input says; DHW keeps running from the boiler's own
+tank sensor. Leave it out and the boiler's own input has the call again.
+While bit 0 is set, 40002 (and so `room_thermostat_1_demand`) reads the
+commanded value, not the wired thermostat. `bms.heat_commanded` says which.
+
+Checked live on a Knight WHB399N with its thermostat input calling: off gave
+standby (status 33) within 10 s and no flame for 3 minutes; raising the DHW
+tank setpoint while off started a DHW call at once (status 19, target 149 F);
+on with a 47 % setpoint gave status 22 and a 109 F target within 11 s.
 
 ### Outdoor temperature
 
@@ -154,8 +173,8 @@ matches this, re-encoded with the read formula
 30.0 F as 13406). Fed values also truncate to 0.1 C. The boiler's own sensor
 is fine below freezing; only the written path breaks. So Fahrenheit writes
 below 32 F raise `ValueError`. Clamp to 32 F instead; a reset curve is
-normally at its cap long before then. The other BMS writes (enable,
-thermostat commands, tank setpoint, firing rate) aren't implemented.
+normally at its cap long before then. The other BMS writes (the other
+thermostat coils, tank setpoint, firing rate) aren't implemented.
 
 ### Fahrenheit only, for now
 
